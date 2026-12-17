@@ -14,7 +14,8 @@ frontend/dist/
 uploads/
 *.log
 .env
-.env.*
+.env.local
+!.env.example
 
 # Model caches (downloaded at runtime, never committed)
 .pix2text/

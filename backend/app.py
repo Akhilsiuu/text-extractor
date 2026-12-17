@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
 from flask import Flask, jsonify, request, send_file, send_from_directory
 from PIL import Image, UnidentifiedImageError
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -14,6 +15,7 @@ from ocr_engine import local_status, recognize, vision_availability
 from pdf_export import MAX_LATEX_CHARS, export_pdf
 
 BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR.parent / ".env")
 FRONTEND_DIST = (BASE_DIR.parent / "frontend" / "dist").resolve()
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_SIDE = 8000
@@ -47,7 +49,7 @@ def health():
             "ok": True,
             "local": local,
             "vision": vision,
-            "default_engine": "gemini" if vision["gemini"] else "openai" if vision["openai"] else "local",
+            "default_engine": "local",
         }
     )
 
@@ -78,7 +80,8 @@ def ocr():
                 "latex": "",
                 "engine": result["engine"],
                 "empty": True,
-                "warning": "No readable math was found. Try a sharper, well-lit photo, or type the LaTeX yourself.",
+                "warning": result.get("warning")
+                or "No readable math was found. Try a sharper, well-lit photo, or type the LaTeX yourself.",
             }
         )
 

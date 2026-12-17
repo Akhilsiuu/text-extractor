@@ -9,7 +9,7 @@ export default function App() {
   const streamRef = useRef(null);
 
   const [health, setHealth] = useState(null);
-  const [engine, setEngine] = useState("auto");
+  const [engine, setEngine] = useState("local");
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState("");
   const [latex, setLatex] = useState("");
@@ -27,9 +27,7 @@ export default function App() {
       .then((res) => res.json())
       .then((data) => {
         setHealth(data);
-        if (data?.default_engine) {
-          setEngine(data.default_engine === "local" ? "local" : "auto");
-        }
+        setEngine("local");
       })
       .catch(() => {
         setMessage("The backend is not reachable. Start the Flask server and refresh.");
@@ -150,7 +148,10 @@ export default function App() {
         return;
       }
       setStatus("ready");
-      setMessage(`Extracted LaTeX with ${labelForEngine(data.engine)}. Edit anything that looks off.`);
+      setMessage(
+        data.warning ||
+          `Extracted LaTeX with ${labelForEngine(data.engine)}. Edit anything that looks off.`
+      );
     } catch (_error) {
       setStatus("error");
       setMessage("Could not reach the OCR service. Is the Flask backend running?");
@@ -197,10 +198,10 @@ export default function App() {
   const vision = health?.vision || {};
   const local = health?.local || {};
   const engines = [
-    { id: "auto", label: "Automatic" },
-    { id: "local", label: "Local Pix2Text" },
+    { id: "local", label: "Local Qwen3-VL" },
+    { id: "pix2text", label: "Local Pix2Text" },
   ];
-  if (vision.gemini) engines.push({ id: "gemini", label: "Gemini vision" });
+  if (vision.gemini) engines.push({ id: "gemini", label: "Gemini 3.5 Flash" });
   if (vision.openai) engines.push({ id: "openai", label: "GPT-4o vision" });
 
   return (
@@ -214,12 +215,10 @@ export default function App() {
         </p>
         <div className="engine-row">
           <span className="pill">
-            Local OCR: Pix2Text {local.importable === false ? "unavailable" : "ready to load"}
+            Local OCR: {local.vlm?.files_ready && local.vlm?.runtime_ready ? "Qwen3-VL ready" : "Qwen3-VL setup needed"}
           </span>
           <span className="pill muted">
-            {vision.gemini || vision.openai
-              ? "Vision API available from environment keys"
-              : "No vision API key set — local OCR only"}
+            Offline vision model on this PC — no API key
           </span>
         </div>
       </header>
@@ -352,8 +351,9 @@ export default function App() {
 }
 
 function labelForEngine(engine) {
-  if (engine === "gemini") return "Gemini vision";
+  if (engine === "gemini") return "Gemini 3.5 Flash";
   if (engine === "openai") return "GPT-4o vision";
   if (engine === "pix2text") return "local Pix2Text";
+  if (engine === "qwen3-vl") return "local Qwen3-VL";
   return engine || "OCR";
 }

@@ -1,16 +1,27 @@
-"""Math OCR: local Pix2Text, with optional Gemini / GPT-4o when keys exist."""
+"""Math OCR: local Qwen3-VL page transcription, with Pix2Text fallback."""
 
 from __future__ import annotations
 
 import base64
 import io
 import os
+import random
 import re
 import threading
+import time
 from typing import Any
 
 import requests
 from PIL import Image, ImageOps, ImageFilter, ImageEnhance
+
+try:
+    from local_vlm import available as vlm_available
+    from local_vlm import recognize_image as vlm_recognize
+    from local_vlm import status as vlm_status
+except ImportError:
+    from backend.local_vlm import available as vlm_available
+    from backend.local_vlm import recognize_image as vlm_recognize
+    from backend.local_vlm import status as vlm_status
 
 VISION_PROMPT = (
     "Transcribe the handwritten math notes in this image into LaTeX. "
@@ -26,7 +37,13 @@ _p2t_lock = threading.Lock()
 _local_ready = False
 
 
+def _cloud_allowed() -> bool:
+    return os.environ.get("MATH_OCR_ALLOW_CLOUD", "").strip() in {"1", "true", "yes"}
+
+
 def vision_availability() -> dict[str, bool]:
+    if not _cloud_allowed():
+        return {"gemini": False, "openai": False}
     return {
         "gemini": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "openai": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
@@ -34,11 +51,14 @@ def vision_availability() -> dict[str, bool]:
 
 
 def local_status() -> dict[str, Any]:
+    vlm = vlm_status()
     return {
-        "engine": "pix2text",
-        "ready": _local_ready,
-        "error": _p2t_error,
+        "engine": "qwen3-vl" if vlm.get("files_ready") and vlm.get("runtime_ready") else "pix2text",
+        "ready": _local_ready or bool(vlm.get("ready")),
+        "error": _p2t_error or vlm.get("error"),
         "importable": _pix2text_importable(),
+        "vlm": vlm,
+        "pix2text_ready": _local_ready,
     }
 
 
@@ -104,29 +124,49 @@ def image_to_png_bytes(image: Image.Image) -> bytes:
 
 def recognize(image: Image.Image, engine: str = "auto") -> dict[str, Any]:
     engine = (engine or "auto").strip().lower()
-    if engine not in {"auto", "local", "gemini", "openai"}:
+    if engine not in {"auto", "local", "vlm", "pix2text", "gemini", "openai"}:
         raise ValueError("Unknown OCR engine.")
 
     available = vision_availability()
     chosen = engine
-    if engine == "auto":
-        if available["gemini"]:
-            chosen = "gemini"
-        elif available["openai"]:
-            chosen = "openai"
-        else:
-            chosen = "local"
+    if engine in {"auto", "local"}:
+        chosen = "vlm" if vlm_available() else "pix2text"
 
     if chosen == "gemini":
         if not available["gemini"]:
-            raise RuntimeError("Gemini OCR was requested, but GEMINI_API_KEY is not set.")
+            raise RuntimeError("Cloud OCR is disabled. This app reads notes with the local vision model.")
         latex = _gemini_ocr(image)
         return _result(latex, "gemini")
     if chosen == "openai":
         if not available["openai"]:
-            raise RuntimeError("GPT-4o OCR was requested, but OPENAI_API_KEY is not set.")
+            raise RuntimeError("Cloud OCR is disabled. This app reads notes with the local vision model.")
         latex = _openai_ocr(image)
         return _result(latex, "openai")
+    if chosen == "vlm":
+        try:
+            latex = vlm_recognize(preprocess_image(image))
+            result = _result(latex, "qwen3-vl")
+            formula = _single_formula_fallback(image)
+            if formula and _prefer_formula_ocr(image, result["latex"], formula):
+                picked = _result(formula, "pix2text")
+                picked["warning"] = "A single equation was read with local formula OCR."
+                return picked
+            if result["empty"]:
+                fallback = _result(_local_ocr(image), "pix2text")
+                if not fallback["empty"]:
+                    fallback["warning"] = (
+                        "The local vision model found no text, so Pix2Text was used instead."
+                    )
+                    return fallback
+            return result
+        except RuntimeError as exc:
+            latex = _local_ocr(image)
+            result = _result(latex, "pix2text")
+            result["warning"] = (
+                "The local vision model could not finish, so Pix2Text was used instead. "
+                + _safe_error(exc)
+            )
+            return result
 
     latex = _local_ocr(image)
     return _result(latex, "pix2text")
@@ -148,29 +188,73 @@ def _local_ocr(image: Image.Image) -> str:
     text = ""
     errors: list[str] = []
 
-    # Handwritten notes are often a single displayed equation. Try formula OCR first,
-    # then fall back to mixed text-and-formula recognition for fuller pages.
-    try:
-        formula = p2t.recognize_formula(prepared)
-        formula_text = _coerce_latex(formula)
-        if formula_text.strip():
-            text = _wrap_display(formula_text)
-    except Exception as exc:
-        errors.append(_safe_error(exc))
-
+    # Full notebook pages need layout-aware mixed OCR. A single cropped equation
+    # still benefits from formula-only recognition.
     mixed_text = ""
     try:
-        mixed = p2t.recognize_text_formula(prepared, resized_shape=768, return_text=True)
+        mixed = p2t.recognize_text_formula(prepared, resized_shape=1280, return_text=True)
         mixed_text = _coerce_latex(mixed)
     except Exception as exc:
         errors.append(_safe_error(exc))
 
-    if mixed_text.strip() and _looks_richer(mixed_text, text):
+    formula_text = ""
+    try:
+        formula = p2t.recognize_formula(prepared)
+        formula_text = _wrap_display(_coerce_latex(formula))
+    except Exception as exc:
+        errors.append(_safe_error(exc))
+
+    if mixed_text.strip() and (not formula_text.strip() or _looks_richer(mixed_text, formula_text)):
         text = mixed_text
+    else:
+        text = formula_text or mixed_text
 
     if not text.strip() and errors:
         raise RuntimeError("Local OCR failed: " + " | ".join(errors[:2]))
     return text
+
+
+def _single_formula_fallback(image: Image.Image) -> str:
+    width, height = image.size
+    # A wide notebook spread is a full page, not one cropped equation.
+    if width >= 900 and width > int(height * 1.25):
+        return ""
+    try:
+        p2t = _load_pix2text()
+        formula = _wrap_display(_coerce_latex(p2t.recognize_formula(preprocess_image(image))))
+    except Exception:
+        return ""
+    if _ocr_score(formula) < 3:
+        return ""
+    return formula
+
+
+def _prefer_formula_ocr(image: Image.Image, vlm_latex: str, formula: str) -> bool:
+    if not formula.strip():
+        return False
+    width, height = image.size
+    # Small images are usually one cropped equation, where formula OCR is stronger.
+    if width * height <= 700_000:
+        return True
+    vlm_blocks = [block for block in (vlm_latex or "").split("$$") if block.strip()]
+    return len(vlm_blocks) <= 2 and _ocr_score(formula) >= _ocr_score(vlm_latex)
+
+
+def _ocr_score(text: str) -> int:
+    value = (text or "").strip()
+    if not value:
+        return -1
+    score = value.count("\\")
+    if value.count("{") != value.count("}"):
+        score -= 6
+    if re.search(r"[\u4e00-\u9fff]", value):
+        score -= 20
+    for token in ("\\frac", "\\int", "\\lim", "\\sin", "\\cos", "\\sum"):
+        score += 2 * value.count(token)
+    blocks = [block.strip() for block in value.split("\n\n") if block.strip()]
+    if len(blocks) != len(set(blocks)):
+        score -= 8
+    return score
 
 
 def _looks_richer(candidate: str, current: str) -> bool:
@@ -202,22 +286,53 @@ def _gemini_ocr(image: Image.Image) -> str:
             }
         ]
     }
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
-    response = requests.post(
-        url,
-        headers={"Content-Type": "application/json", "x-goog-api-key": key},
-        json=payload,
-        timeout=60,
-    )
-    if response.status_code >= 400:
-        raise RuntimeError(f"Gemini OCR request failed ({response.status_code}).")
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    response = _gemini_post(url, key, payload)
     data = response.json()
     try:
         parts = data["candidates"][0]["content"]["parts"]
-        text = "".join(part.get("text", "") for part in parts)
+        text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
     except (KeyError, IndexError, TypeError) as exc:
         raise RuntimeError("Gemini returned an unexpected response.") from exc
     return text
+
+
+def _gemini_post(url: str, key: str, payload: dict[str, Any]) -> requests.Response:
+    last_error = "Gemini OCR request failed."
+    for attempt in range(4):
+        response = requests.post(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+            json=payload,
+            timeout=90,
+        )
+        if response.status_code < 400:
+            return response
+        last_error = _gemini_error_message(response)
+        if response.status_code not in {429, 500, 502, 503, 504} or attempt == 3:
+            raise RuntimeError(last_error)
+        time.sleep((2 ** attempt) + random.uniform(0, 0.4))
+    raise RuntimeError(last_error)
+
+
+def _gemini_error_message(response: requests.Response) -> str:
+    detail = ""
+    try:
+        detail = str(response.json().get("error", {}).get("message") or "")
+    except Exception:
+        detail = ""
+    detail = re.sub(r"(key|token|authorization)[=: ]+\S+", r"\1=<redacted>", detail, flags=re.I)
+    if response.status_code == 503:
+        return "Gemini is temporarily overloaded (503). Retry in a moment."
+    if detail:
+        return f"Gemini OCR request failed ({response.status_code}): {detail[:180]}"
+    return f"Gemini OCR request failed ({response.status_code})."
+
+
+def _is_transient_gemini_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(token in lowered for token in ("503", "429", "overloaded", "unavailable", "timeout"))
 
 
 def _openai_ocr(image: Image.Image) -> str:
@@ -297,6 +412,15 @@ def _normalize_latex(text: str) -> str:
     cleaned = text.strip()
     cleaned = re.sub(r"^```(?:latex|tex)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
+    cleaned = re.sub(
+        r"\\begin\{(equation\*?|align\*?|displaymath)\}([\s\S]*?)\\end\{\1\}",
+        lambda match: "$$\n" + match.group(2).strip() + "\n$$",
+        cleaned,
+    )
+    cleaned = re.sub(r"\\begin\{(center|flushleft|flushright)\}", "", cleaned)
+    cleaned = re.sub(r"\\end\{(center|flushleft|flushright)\}", "", cleaned)
+    cleaned = re.sub(r"\\textbf\{([^{}]*)\}", r"\1", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
 
