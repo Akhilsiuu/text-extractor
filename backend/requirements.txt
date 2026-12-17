@@ -1,0 +1,11 @@
+flask>=3.0.0
+flask-cors>=4.0.0
+pillow>=10.0.0
+numpy>=1.24.0
+requests>=2.31.0
+matplotlib>=3.7.0
+reportlab>=4.0.0
+pix2text>=1.1.0
+# cnstd 1.2.8 still imports resolve_model_key, which RapidOCR 3.10 removed.
+rapidocr<3.10
+onnxruntime>=1.16.0

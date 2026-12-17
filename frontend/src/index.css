@@ -1,0 +1,302 @@
+:root {
+  --ink: #1c2838;
+  --muted: #5c6b7a;
+  --paper: #f4efe4;
+  --card: #fffdf8;
+  --line: #e2d8c6;
+  --accent: #b5472a;
+  --accent-dark: #8c341d;
+  --ok: #215c45;
+  --ok-bg: #e5f3ec;
+  --bad: #8c2f2f;
+  --bad-bg: #f8e8e6;
+  --shadow: 0 18px 40px rgba(40, 32, 20, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  min-height: 100%;
+}
+
+body {
+  font-family: "Source Sans 3", "Segoe UI", sans-serif;
+  color: var(--ink);
+  background:
+    radial-gradient(circle at top left, rgba(181, 71, 42, 0.08), transparent 28%),
+    linear-gradient(180deg, #f7f1e6 0%, var(--paper) 100%);
+}
+
+.page {
+  width: min(1180px, calc(100% - 32px));
+  margin: 0 auto;
+  padding: 32px 0 64px;
+}
+
+.hero h1 {
+  font-family: Fraunces, Georgia, serif;
+  font-size: clamp(2.4rem, 6vw, 4.2rem);
+  margin: 0 0 8px;
+  letter-spacing: -0.03em;
+}
+
+.eyebrow {
+  text-transform: uppercase;
+  letter-spacing: 0.16em;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--accent);
+  margin: 0 0 8px;
+}
+
+.lede {
+  max-width: 42rem;
+  color: var(--muted);
+  font-size: 1.08rem;
+  line-height: 1.5;
+}
+
+.engine-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.pill {
+  background: #efe4d2;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.pill.muted {
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.banner {
+  margin: 20px 0 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  font-weight: 600;
+}
+
+.banner.ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.banner.bad {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+  margin-top: 22px;
+}
+
+.preview-card {
+  grid-column: 1 / -1;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 20px;
+  box-shadow: var(--shadow);
+}
+
+.card h2 {
+  margin: 0 0 14px;
+  font-size: 1.15rem;
+}
+
+.dropzone {
+  min-height: 240px;
+  border: 1.5px dashed #cbbba3;
+  border-radius: 16px;
+  background:
+    repeating-linear-gradient(
+      180deg,
+      transparent,
+      transparent 27px,
+      rgba(80, 110, 150, 0.08) 28px
+    ),
+    #fbf7ef;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+
+.dropzone.over {
+  border-color: var(--accent);
+  background-color: #fff6ee;
+}
+
+.drop-copy {
+  text-align: center;
+  color: var(--muted);
+  display: grid;
+  gap: 6px;
+}
+
+.note-preview {
+  width: 100%;
+  height: 280px;
+  object-fit: contain;
+  background: #fff;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+button,
+select,
+input,
+textarea {
+  font: inherit;
+}
+
+button {
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 10px 14px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+
+button.primary:hover {
+  background: var(--accent-dark);
+}
+
+button.ghost {
+  background: transparent;
+}
+
+button.wide {
+  width: 100%;
+}
+
+button:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0;
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+
+.field input,
+.field select,
+.field textarea {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: #fff;
+  color: var(--ink);
+  font-weight: 400;
+}
+
+.field textarea {
+  min-height: 220px;
+  resize: vertical;
+  font-family: "IBM Plex Mono", Consolas, monospace;
+  font-size: 0.92rem;
+  line-height: 1.45;
+}
+
+.hint,
+.empty-preview {
+  color: var(--muted);
+}
+
+.preview-body {
+  min-height: 160px;
+  padding: 8px 4px 4px;
+  overflow-x: auto;
+}
+
+.preview-body .prose {
+  line-height: 1.55;
+}
+
+.math-display {
+  margin: 12px 0;
+  padding: 10px;
+  background: #f7f1e6;
+  border-radius: 12px;
+}
+
+.math-error {
+  color: var(--bad);
+  font-family: "IBM Plex Mono", Consolas, monospace;
+}
+
+.camera {
+  margin-top: 8px;
+}
+
+.camera video {
+  width: 100%;
+  border-radius: 14px;
+  background: #111;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+@media (max-width: 860px) {
+  .page {
+    width: min(1180px, calc(100% - 20px));
+    padding-top: 20px;
+  }
+
+  .layout {
+    grid-template-columns: 1fr;
+  }
+
+  .note-preview,
+  .dropzone {
+    min-height: 200px;
+    height: auto;
+  }
+
+  .actions button,
+  button.wide {
+    min-height: 44px;
+  }
+}
