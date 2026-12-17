@@ -25,7 +25,10 @@ HF = "https://huggingface.co/Qwen/Qwen3-VL-{size}-Instruct-GGUF/resolve/main"
 MODELS = {
     "2b": ("Qwen3VL-2B-Instruct-Q8_0.gguf", "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf"),
     "4b": ("Qwen3VL-4B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"),
-    "8b": ("Qwen3VL-8B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf"),
+    # 8-bit (8.7 GB): closest to the full model. On an 8 GB GPU part of it runs
+    # on the CPU, so it is slower; 8b-q4 (5 GB) fits fully on 8 GB.
+    "8b": ("Qwen3VL-8B-Instruct-Q8_0.gguf", "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf"),
+    "8b-q4": ("Qwen3VL-8B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf"),
 }
 
 
@@ -60,7 +63,7 @@ def main() -> int:
             print("llama-server.exe was not found after extracting the runtime.", file=sys.stderr)
             return 1
 
-    base = HF.format(size=size.upper())
+    base = HF.format(size=size.split("-")[0].upper())
     for name in MODELS[size]:
         url = f"{base}/{name}"
         dest = MODELS_DIR / name

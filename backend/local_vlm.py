@@ -30,7 +30,7 @@ LLAMA_DIR = MODELS_DIR / "llama.cpp"
 MODEL_SETS = (
     (
         "qwen3-vl-8b",
-        ("Qwen3VL-8B-Instruct-Q4_K_M.gguf", "Qwen3VL-8B-Instruct-Q8_0.gguf"),
+        ("Qwen3VL-8B-Instruct-Q8_0.gguf", "Qwen3VL-8B-Instruct-Q4_K_M.gguf"),
         ("mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf", "mmproj-Qwen3VL-8B-Instruct-F16.gguf"),
     ),
     (
@@ -417,9 +417,9 @@ def _ensure_server() -> None:
             # Another process owns the port but did not answer as our server.
             raise RuntimeError(f"Port {SERVER_PORT} is busy, so the local vision model could not start.")
 
-        # Try the whole model on the GPU first; if it does not fit in VRAM,
-        # keep part of it on the CPU instead of failing.
-        layer_options = ["99", "24", "12"] if _cuda_available() else ["0"]
+        # Try the whole model on the GPU first; if it does not fit in VRAM, let
+        # llama.cpp measure free memory and keep the rest of the model on the CPU.
+        layer_options = ["99", "auto"] if _cuda_available() else ["0"]
         last_error = None
         for ngl in layer_options:
             try:

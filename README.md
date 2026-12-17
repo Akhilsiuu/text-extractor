@@ -40,7 +40,7 @@ On macOS or Linux, activate the virtualenv with `source .venv/bin/activate` and 
 
 `setup_local_vlm.py` stores the runtime and weights in the `models` folder. That folder is gitignored.
 
-The setup script picks the model size from your GPU's memory: Qwen3-VL-8B with 8 GB or more, 4B with 4 GB or more, otherwise 2B. To choose yourself, pass `--model 2b`, `--model 4b` or `--model 8b`. RTX 50-series GPUs get the CUDA 13 build of llama.cpp, which needs NVIDIA driver 580 or newer.
+The setup script picks the model size from your GPU's memory: Qwen3-VL-8B (8-bit, 8.7 GB) with 8 GB or more, 4B with 4 GB or more, otherwise 2B. To choose yourself, pass `--model 2b`, `--model 4b`, `--model 8b` or `--model 8b-q4`. On an 8 GB GPU the 8-bit 8B model does not fit completely, so llama.cpp keeps part of it on the CPU: it reads best but is slower. `--model 8b-q4` (5 GB) fits fully on 8 GB and is faster, with slightly lower accuracy. RTX 50-series GPUs get the CUDA 13 build of llama.cpp, which needs NVIDIA driver 580 or newer.
 
 ## Run
 

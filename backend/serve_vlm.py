@@ -30,7 +30,8 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="0.0.0.0", help="Address to listen on (default: all networks)")
     parser.add_argument("--context", type=int, default=8192, help="Context size in tokens")
-    parser.add_argument("--gpu-layers", default="99", help="Layers on the GPU (99 = all)")
+    parser.add_argument("--gpu-layers", default="auto",
+                        help="Layers on the GPU: auto (fit to free GPU memory), all, or a number")
     args = parser.parse_args()
 
     paths = local_vlm.model_paths()
@@ -47,6 +48,7 @@ def main() -> int:
         "-m", str(paths["llm"]),
         "--mmproj", str(paths["mmproj"]),
         "-ngl", str(args.gpu_layers),
+        "--fit-target", "512",  # leave 512 MB of GPU memory free when fitting
         "-c", str(args.context),
         "-np", "1",
         "--host", args.host,
