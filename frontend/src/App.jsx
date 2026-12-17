@@ -215,7 +215,7 @@ export default function App() {
         </p>
         <div className="engine-row">
           <span className="pill">
-            Local OCR: {local.vlm?.files_ready && local.vlm?.runtime_ready ? "Qwen3-VL ready" : "Qwen3-VL setup needed"}
+            Local OCR: {local.vlm?.files_ready && local.vlm?.runtime_ready ? `${labelForEngine(local.vlm?.engine).replace("local ", "")} ready` : "Qwen3-VL setup needed"}
           </span>
           <span className="pill muted">
             Offline vision model on this PC — no API key
@@ -354,6 +354,9 @@ function labelForEngine(engine) {
   if (engine === "gemini") return "Gemini 3.5 Flash";
   if (engine === "openai") return "GPT-4o vision";
   if (engine === "pix2text") return "local Pix2Text";
-  if (engine === "qwen3-vl") return "local Qwen3-VL";
+  if (engine && engine.startsWith("qwen3-vl")) {
+    const size = engine.split("-")[2];
+    return size ? `local Qwen3-VL ${size.toUpperCase()}` : "local Qwen3-VL";
+  }
   return engine || "OCR";
 }

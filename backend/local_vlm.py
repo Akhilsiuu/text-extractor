@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -16,31 +17,77 @@ from typing import Any
 import requests
 from PIL import Image
 
+try:
+    from page_clean import find_lines
+except ImportError:
+    from backend.page_clean import find_lines
+
 ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = Path(os.environ.get("MATH_OCR_MODELS_DIR", str(ROOT / "models"))).resolve()
 LLAMA_DIR = MODELS_DIR / "llama.cpp"
-LLM_CANDIDATES = (
-    "Qwen3VL-2B-Instruct-Q8_0.gguf",
-    "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
-)
-MMPROJ_CANDIDATES = (
-    "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf",
-    "mmproj-Qwen3VL-2B-Instruct-F16.gguf",
+# Model sets, best first. The first set whose weights and vision projector are
+# both on disk is used. MATH_OCR_VLM_MODEL=2b or 4b forces one set.
+MODEL_SETS = (
+    (
+        "qwen3-vl-4b",
+        ("Qwen3VL-4B-Instruct-Q4_K_M.gguf", "Qwen3VL-4B-Instruct-Q8_0.gguf"),
+        ("mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf", "mmproj-Qwen3VL-4B-Instruct-F16.gguf"),
+    ),
+    (
+        "qwen3-vl-2b",
+        ("Qwen3VL-2B-Instruct-Q8_0.gguf", "Qwen3VL-2B-Instruct-Q4_K_M.gguf"),
+        ("mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf", "mmproj-Qwen3VL-2B-Instruct-F16.gguf"),
+    ),
 )
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = int(os.environ.get("MATH_OCR_VLM_PORT", "8765"))
 
 PAGE_PROMPT = (
-    "Transcribe the handwritten math notes in this image into LaTeX. "
+    "Transcribe the handwritten math notes in this image into LaTeX, exactly as written. "
     "Return only the transcription. Do not write a LaTeX document, preamble, "
     "markdown fence, or commentary. "
-    "Use $$...$$ for display equations and $...$ for inline math. "
-    "Keep headings as plain text lines. "
-    "Copy each heading and equation once, from top to bottom. "
+    "This is a copy task, not a math task: do not solve, simplify, correct, complete "
+    "or continue anything, and never add a step, term or equation that is not written. "
+    "If a line is unfinished on the page, leave it unfinished. "
+    "Skip crossed-out writing, stray dots and smudges. "
+    "Use $$...$$ for display equations, one per written line, and $...$ for inline math. "
+    "Keep headings and question numbers as plain text lines, for example: 2) Curl $r$. "
+    "Copy each heading and equation once, from top to bottom; "
+    "short notes written to the side come after the main column. "
+    "Unit vectors i, j, k written with a bar or hat can look like T, J or K: "
+    "write them as \\bar{i}, \\bar{j}, \\bar{k} (or \\hat{i} if a hat is drawn). "
+    "Write cos, sin, tan, log, ln and lim as \\cos, \\sin, \\tan, \\log, \\ln, \\lim. "
+    "A determinant drawn with vertical bars is \\begin{vmatrix} ... \\end{vmatrix}. "
     "Use the same variables and limits that are written on the page. "
+    "A handwritten lambda is written \\lambda; do not read it as \\xi, \\zeta, t, s or 2\\pi, "
+    "and keep the same variable letter in every equation. "
+    "Do not use itemize, enumerate or \\item. "
     "Stop when the page ends. "
     "If the image has no readable math, return an empty string."
 )
+
+LINE_PROMPT = (
+    "This image is one handwritten line cut from a page of math notes. "
+    "Transcribe only what is visible in this image into LaTeX, exactly as written. "
+    "Return just that one line: no explanation, no markdown, and nothing that is not visible. "
+    "Do not solve, simplify or continue it. "
+    "If the line is a heading or label, such as 2) Curl r, return it as plain text "
+    "with any math in $...$, for example: 2) Curl $r$. "
+    "Otherwise return the bare LaTeX with no $ signs. "
+    "Skip crossed-out marks and stray dots. "
+    "Unit vectors i, j, k written with a bar or hat can look like T, J or K: "
+    "write them as \\bar{i}, \\bar{j}, \\bar{k}. "
+    "Write cos, sin, tan, log, ln and lim as \\cos, \\sin, \\tan, \\log, \\ln, \\lim. "
+    "A determinant drawn with vertical bars is \\begin{vmatrix} ... \\end{vmatrix}."
+)
+MAX_LINES = 60
+PAGE_MAX_TOKENS = 1400
+LINE_PAD = 14
+# Lines are enlarged to about this height: the model reads small handwriting far better.
+LINE_TARGET_HEIGHT = 200
+LINE_MAX_TOKENS = 220
+# How many earlier lines to show the model as context for the next line.
+CONTEXT_LINES = 8
 
 _lock = threading.Lock()
 _server_proc: subprocess.Popen[str] | None = None
@@ -49,13 +96,27 @@ _error: str | None = None
 _cuda_cached: bool | None = None
 
 
-def model_paths() -> dict[str, Path]:
+def model_paths() -> dict[str, Any]:
+    name, llm, mmproj = _pick_model_set()
     return {
-        "llm": _first_existing(LLM_CANDIDATES),
-        "mmproj": _first_existing(MMPROJ_CANDIDATES),
+        "name": name,
+        "llm": llm,
+        "mmproj": mmproj,
         "server": _find_binary("llama-server.exe") or _find_binary("llama-server"),
         "cli": _find_binary("llama-mtmd-cli.exe") or _find_binary("llama-mtmd-cli"),
     }
+
+
+def _pick_model_set() -> tuple[str, Path, Path]:
+    forced = os.environ.get("MATH_OCR_VLM_MODEL", "").strip().lower()
+    sets = [s for s in MODEL_SETS if not forced or s[0].endswith(forced)] or list(MODEL_SETS)
+    for name, llms, projs in sets:
+        llm, proj = _first_existing(llms), _first_existing(projs)
+        if llm.is_file() and proj.is_file():
+            return name, llm, proj
+    # Nothing complete on disk: report the smallest set, which setup downloads.
+    name, llms, projs = MODEL_SETS[-1]
+    return name, _first_existing(llms), _first_existing(projs)
 
 
 def _first_existing(names: tuple[str, ...]) -> Path:
@@ -71,7 +132,7 @@ def status() -> dict[str, Any]:
     files_ready = bool(paths["llm"] and paths["llm"].is_file() and paths["mmproj"] and paths["mmproj"].is_file())
     runtime_ready = bool(paths["server"] or paths["cli"])
     return {
-        "engine": "qwen3-vl-2b",
+        "engine": paths["name"],
         "ready": _ready,
         "files_ready": files_ready,
         "runtime_ready": runtime_ready,
@@ -93,13 +154,118 @@ def recognize_image(image: Image.Image) -> str:
     pages = _split_notebook_spread(image)
     chunks: list[str] = []
     for page in pages:
-        text = _transcribe(page)
+        text = _read_page(page)
         if text.strip():
             chunks.append(text.strip())
     return "\n\n".join(chunks).strip()
 
 
-def _transcribe(image: Image.Image) -> str:
+def _read_page(page: Image.Image) -> str:
+    """Read the whole page, and re-read it line by line if the model ran away.
+
+    A full-page read keeps context (the same r in "Curl r" and in "dr/dt"),
+    so it is the most accurate when it works. Its failure mode is writing far
+    more than the page holds, such as solving the problem; that is detected by
+    comparing against the number of written lines found on the page.
+    """
+    boxes = find_lines(page)
+    if not boxes or len(boxes) > MAX_LINES:
+        return _transcribe(page)
+    budget = min(PAGE_MAX_TOKENS, 110 * len(boxes) + 200)
+    text = _transcribe(page, max_tokens=budget)
+    if not _ran_away(text, len(boxes)):
+        return text
+    return _transcribe_lines(page, boxes) or text
+
+
+def _ran_away(text: str, line_count: int) -> bool:
+    blocks = [b for b in re.split(r"\n\s*\n", text or "") if b.strip()]
+    return len(blocks) > int(line_count * 1.5) + 2
+
+
+def _transcribe_lines(page: Image.Image, boxes: list | None = None) -> str | None:
+    """Read a page one written line at a time.
+
+    A small vision model shown a whole page tends to keep writing after the
+    last real line (it "solves" the problem). Shown one line, with a short
+    token budget, it can only copy what is there. Returns None when the page
+    cannot be split into lines, so the caller can read it whole.
+    """
+    boxes = boxes if boxes is not None else find_lines(page)
+    if not boxes or len(boxes) > MAX_LINES:
+        return None
+    out: list[str] = []
+    for x0, y0, x1, y1 in boxes:
+        crop = page.crop(
+            (
+                max(0, x0 - LINE_PAD),
+                max(0, y0 - LINE_PAD),
+                min(page.width, x1 + LINE_PAD),
+                min(page.height, y1 + LINE_PAD),
+            )
+        )
+        if crop.height < LINE_TARGET_HEIGHT:
+            factor = min(LINE_TARGET_HEIGHT / crop.height, 1800 / crop.width)
+            if factor > 1.0:
+                crop = crop.resize(
+                    (int(crop.width * factor), int(crop.height * factor)), Image.Resampling.LANCZOS
+                )
+        line = _format_line(
+            _transcribe(crop, prompt=_line_prompt(out), max_tokens=LINE_MAX_TOKENS)
+        )
+        if line:
+            out.append(line)
+    return "\n\n".join(out)
+
+
+def _line_prompt(previous: list[str]) -> str:
+    """Add the lines read so far, so letters that look alike are read consistently."""
+    if not previous:
+        return LINE_PROMPT
+    context = "\n".join(" ".join(p.replace("$$", "").split()) for p in previous[-CONTEXT_LINES:])
+    return (
+        LINE_PROMPT
+        + "\n\nFor reference only, the lines above this one on the same page were read as:\n"
+        + context
+        + "\nDo not repeat those lines. Read the new image; where a handwritten letter is "
+        "ambiguous, prefer the variable names already used above (for example r and dr, "
+        "not \\tau, \\gamma, du or dl). Use t, not \\theta, if t is the variable above."
+    )
+
+
+def _format_line(text: str) -> str:
+    """Turn one line of model output into a text line or a $$...$$ display block."""
+    text = text.strip()
+    if not text:
+        return ""
+    if "\\begin" not in text:
+        # One line was asked for; anything after the first line is invented.
+        text = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    for start, end in (("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)")):
+        if text.startswith(start) and text.endswith(end) and len(text) > len(start) + len(end):
+            return f"$$\n{_tidy_math(text[len(start) : -len(end)])}\n$$"
+    if text.startswith("$") and text.endswith("$") and text.count("$") == 2:
+        return f"$$\n{_tidy_math(text[1:-1])}\n$$"
+    if "$" in text:
+        return text  # a heading or sentence with inline math
+    return f"$$\n{_tidy_math(text)}\n$$"
+
+
+_FUNCTION_NAMES = re.compile(r"(?<![\\a-zA-Z])(sinh|cosh|tanh|sin|cos|tan|cot|sec|csc|log|ln|exp|lim)(?![a-zA-Z])")
+_UNICODE_MATH = {"·": r" \cdot ", "∫": r"\int ", "×": r" \times ", "∇": r"\nabla ", "∂": r"\partial ",
+                 "−": "-", "≤": r" \leq ", "≥": r" \geq ", "≠": r" \neq ", "→": r" \to ", "π": r"\pi ",
+                 "θ": r"\theta ", "λ": r"\lambda ", "α": r"\alpha ", "β": r"\beta ", "²": "^2", "³": "^3"}
+
+
+def _tidy_math(text: str) -> str:
+    """Write function names and Unicode symbols the way LaTeX expects."""
+    for char, latex in _UNICODE_MATH.items():
+        text = text.replace(char, latex)
+    text = _FUNCTION_NAMES.sub(r"\\\1", text)
+    return re.sub(r"[ ]{2,}", " ", text).strip()
+
+
+def _transcribe(image: Image.Image, prompt: str = PAGE_PROMPT, max_tokens: int = PAGE_MAX_TOKENS) -> str:
     _ensure_server()
     png = _png_bytes(image)
     payload = {
@@ -107,7 +273,7 @@ def _transcribe(image: Image.Image) -> str:
         "top_k": 1,
         "top_p": 1,
         "seed": 1,
-        "max_tokens": 1400,
+        "max_tokens": max_tokens,
         "repeat_penalty": 1.05,
         "messages": [
             {
@@ -119,7 +285,7 @@ def _transcribe(image: Image.Image) -> str:
                             "url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")
                         },
                     },
-                    {"type": "text", "text": PAGE_PROMPT},
+                    {"type": "text", "text": prompt},
                 ],
             }
         ],
@@ -142,11 +308,14 @@ def _transcribe(image: Image.Image) -> str:
 def _ensure_server() -> None:
     global _server_proc, _ready, _error
     with _lock:
-        if _server_healthy():
-            _ready = True
-            _error = None
-            return
         paths = model_paths()
+        if _server_healthy():
+            if _server_model_matches(paths["llm"]):
+                _ready = True
+                _error = None
+                return
+            # A server from an earlier run still has another model loaded.
+            _stop_stale_server()
         server = paths["server"]
         if server is None:
             raise RuntimeError("llama-server was not found. Run: python backend\\setup_local_vlm.py")
@@ -154,58 +323,112 @@ def _ensure_server() -> None:
             # Another process owns the port but did not answer as our server.
             raise RuntimeError(f"Port {SERVER_PORT} is busy, so the local vision model could not start.")
 
-        ngl = "99" if _cuda_available() else "0"
-        command = [
-            str(server),
-            "-m",
-            str(paths["llm"]),
-            "--mmproj",
-            str(paths["mmproj"]),
-            "-ngl",
-            ngl,
-            "-c",
-            "4096",
-            "-np",
-            "1",
-            "--host",
-            SERVER_HOST,
-            "--port",
-            str(SERVER_PORT),
-            "--no-ui",
-        ]
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
-        log_path = MODELS_DIR / "llama-server.log"
-        try:
-            log_handle = open(log_path, "ab")
-            _server_proc = subprocess.Popen(
-                command,
-                cwd=str(server.parent),
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                creationflags=creationflags,
-            )
-        except OSError as exc:
-            _ready = False
-            _error = str(exc)[:300]
-            raise RuntimeError(f"Could not start the local vision model: {_error}") from exc
-
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            if _server_proc.poll() is not None:
-                _ready = False
-                _error = "The local vision model exited while starting."
-                raise RuntimeError(_error)
-            if _server_healthy():
-                _ready = True
-                _error = None
+        # Try the whole model on the GPU first; if it does not fit in VRAM,
+        # keep part of it on the CPU instead of failing.
+        layer_options = ["99", "24", "12"] if _cuda_available() else ["0"]
+        last_error = None
+        for ngl in layer_options:
+            try:
+                _start_server(server, paths, ngl)
                 return
-            time.sleep(0.5)
+            except RuntimeError as exc:
+                last_error = exc
+        raise last_error  # type: ignore[misc]
 
+
+def _start_server(server: Path, paths: dict[str, Any], ngl: str) -> None:
+    global _server_proc, _ready, _error
+    command = [
+        str(server),
+        "-m",
+        str(paths["llm"]),
+        "--mmproj",
+        str(paths["mmproj"]),
+        "-ngl",
+        ngl,
+        "-c",
+        "4096",
+        "-np",
+        "1",
+        "--host",
+        SERVER_HOST,
+        "--port",
+        str(SERVER_PORT),
+        "--no-ui",
+    ]
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+    log_path = MODELS_DIR / "llama-server.log"
+    try:
+        log_handle = open(log_path, "ab")
+        _server_proc = subprocess.Popen(
+            command,
+            cwd=str(server.parent),
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            creationflags=creationflags,
+        )
+    except OSError as exc:
         _ready = False
-        _error = "The local vision model took too long to start."
-        raise RuntimeError(_error)
+        _error = str(exc)[:300]
+        raise RuntimeError(f"Could not start the local vision model: {_error}") from exc
+
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        if _server_proc.poll() is not None:
+            _ready = False
+            _error = "The local vision model exited while starting."
+            raise RuntimeError(_error)
+        if _server_healthy():
+            _ready = True
+            _error = None
+            return
+        time.sleep(0.5)
+
+    _ready = False
+    _error = "The local vision model took too long to start."
+    _server_proc.kill()
+    raise RuntimeError(_error)
+
+
+def _server_model_matches(llm: Path) -> bool:
+    try:
+        response = requests.get(f"http://{SERVER_HOST}:{SERVER_PORT}/v1/models", timeout=2)
+        names = [m.get("model") or m.get("name") or "" for m in response.json().get("models", [])]
+        names += [m.get("id", "") for m in response.json().get("data", [])]
+    except (requests.RequestException, ValueError, AttributeError):
+        return False
+    return any(Path(n).name == llm.name for n in names if n)
+
+
+def _stop_stale_server() -> None:
+    """Stop a llama-server from this app's models folder that holds the wrong model."""
+    global _server_proc
+    if _server_proc is not None and _server_proc.poll() is None:
+        _server_proc.terminate()
+        try:
+            _server_proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            _server_proc.kill()
+        _server_proc = None
+        return
+    try:
+        import psutil
+    except ImportError:
+        return
+    for conn in psutil.net_connections(kind="tcp"):
+        if conn.laddr and conn.laddr.port == SERVER_PORT and conn.status == psutil.CONN_LISTEN and conn.pid:
+            try:
+                proc = psutil.Process(conn.pid)
+                if Path(proc.exe()).resolve().is_relative_to(LLAMA_DIR.resolve()):
+                    proc.terminate()
+                    proc.wait(timeout=15)
+            except (psutil.Error, OSError, ValueError):
+                pass
+    deadline = time.time() + 10
+    while time.time() < deadline and _port_open():
+        time.sleep(0.3)
 
 
 def _server_healthy() -> bool:

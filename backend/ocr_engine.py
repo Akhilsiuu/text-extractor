@@ -18,10 +18,12 @@ try:
     from local_vlm import available as vlm_available
     from local_vlm import recognize_image as vlm_recognize
     from local_vlm import status as vlm_status
+    from page_clean import clean_page
 except ImportError:
     from backend.local_vlm import available as vlm_available
     from backend.local_vlm import recognize_image as vlm_recognize
     from backend.local_vlm import status as vlm_status
+    from backend.page_clean import clean_page
 
 VISION_PROMPT = (
     "Transcribe the handwritten math notes in this image into LaTeX. "
@@ -142,11 +144,20 @@ def recognize(image: Image.Image, engine: str = "auto") -> dict[str, Any]:
             raise RuntimeError("Cloud OCR is disabled. This app reads notes with the local vision model.")
         latex = _openai_ocr(image)
         return _result(latex, "openai")
+    # Local engines read a cleaned scan: paper only, flat lighting, and no
+    # show-through from the back of the sheet (which they would transcribe).
+    image = clean_page(image)
     if chosen == "vlm":
         try:
-            latex = vlm_recognize(preprocess_image(image))
-            result = _result(latex, "qwen3-vl")
-            formula = _single_formula_fallback(image)
+            # The cleaned page is already a flat black-on-white scan; sharpening it
+            # again would bring back faint show-through.
+            latex = fix_symbol_lookalikes(vlm_recognize(image))
+            result = _result(latex, vlm_status()["engine"])
+            # Formula OCR only helps on a single cropped equation; on a full page it
+            # takes over a minute and is never picked, so skip it there.
+            formula = ""
+            if _could_be_single_formula(image, result["latex"]):
+                formula = _single_formula_fallback(image)
             if formula and _prefer_formula_ocr(image, result["latex"], formula):
                 picked = _result(formula, "pix2text")
                 picked["warning"] = "A single equation was read with local formula OCR."
@@ -227,6 +238,14 @@ def _single_formula_fallback(image: Image.Image) -> str:
     if _ocr_score(formula) < 3:
         return ""
     return formula
+
+
+def _could_be_single_formula(image: Image.Image, vlm_latex: str) -> bool:
+    width, height = image.size
+    if width * height <= 700_000:
+        return True
+    vlm_blocks = [block for block in (vlm_latex or "").split("$$") if block.strip()]
+    return len(vlm_blocks) <= 2
 
 
 def _prefer_formula_ocr(image: Image.Image, vlm_latex: str, formula: str) -> bool:
@@ -420,8 +439,52 @@ def _normalize_latex(text: str) -> str:
     cleaned = re.sub(r"\\begin\{(center|flushleft|flushright)\}", "", cleaned)
     cleaned = re.sub(r"\\end\{(center|flushleft|flushright)\}", "", cleaned)
     cleaned = re.sub(r"\\textbf\{([^{}]*)\}", r"\1", cleaned)
+    cleaned = re.sub(r"\\(begin|end)\{(itemize|enumerate|description)\}[ \t]*\n?", "", cleaned)
+    cleaned = re.sub(r"(?m)^[ \t]*\\item(\[[^\]]*\])?[ \t]*", "", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
+
+
+# Small local vision models often misread a handwritten lambda as xi, zeta or
+# omega, and inside a formula as a plain letter (t, s) or even "2\pi".
+_ALWAYS_LAMBDA = ("xi", "zeta")
+_LAMBDA_IF_PRESENT = ("omega",)
+_MATH_BLOCK = re.compile(r"\$\$[\s\S]*?\$\$|\$[^$\n]+\$")
+
+
+def fix_symbol_lookalikes(text: str) -> str:
+    """Rewrite common lambda misreads so the page uses one transform variable."""
+    if not text or os.environ.get("MATH_OCR_FIX_LAMBDA", "1").strip() in {"0", "false", "no"}:
+        return text or ""
+    out = text.replace("\u03be", "\\lambda ").replace("\u03b6", "\\lambda ").replace("\u03bb", "\\lambda ")
+    for name in _ALWAYS_LAMBDA:
+        out = re.sub(r"\\" + name + r"(?![a-zA-Z])", r"\\lambda", out)
+    if "\\lambda" not in out:
+        return out
+    for name in _LAMBDA_IF_PRESENT:
+        out = re.sub(r"\\" + name + r"(?![a-zA-Z])", r"\\lambda", out)
+    return _MATH_BLOCK.sub(lambda m: _fix_lambda_block(m.group(0)), out)
+
+
+def _fix_lambda_block(block: str) -> str:
+    # e^{-i2\pi x} where the page means e^{-i\lambda x}
+    block = re.sub(
+        r"e\^\{\s*([+-]?)\s*i\s*2\s*\\pi\s*x\s*\}",
+        lambda m: "e^{" + m.group(1) + "i\\lambda x}",
+        block,
+    )
+    # \sin tx dt  /  \cos sx d\lambda: a lone letter standing in for lambda.
+    trig = re.search(r"\\(?:sin|cos)\s*([a-wyz])\s*x", block)
+    if not trig:
+        return block
+    var = trig.group(1)
+    block = re.sub(r"(\\(?:sin|cos))\s*" + var + r"\s*x", r"\1\\lambda x", block)
+    # Only rename the integration variable when the integral is over that letter.
+    if re.search(r"d\s*" + var + r"(?![a-zA-Z])", block):
+        block = re.sub(r"(?<![a-zA-Z\\])d\s*" + var + r"(?![a-zA-Z])", r"d\\lambda", block)
+        block = re.sub(r"(?<=[a-zA-Z0-9])d" + var + r"(?![a-zA-Z])", r"\\,d\\lambda", block)
+        block = re.sub(r"\(\s*" + var + r"\s*\)", r"(\\lambda)", block)
+    return block
 
 
 def _safe_error(exc: Exception) -> str:
