@@ -64,9 +64,10 @@ def ocr():
         return jsonify({"error": "Choose a photo of your math notes to scan."}), 400
 
     engine = (request.form.get("engine") or "auto").strip().lower()
+    tidy = (request.form.get("tidy") or "1").strip().lower() not in {"0", "false", "no", "off"}
     try:
         image = _read_image(upload)
-        result = recognize(image, engine=engine)
+        result = recognize(image, engine=engine, tidy=tidy)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except RuntimeError as exc:

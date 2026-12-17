@@ -74,10 +74,15 @@ def _clean(rgb: np.ndarray) -> np.ndarray:
 def _crop_to_paper(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
     """Crop to the largest bright, low-saturation region if it is clearly a sheet of paper."""
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    mask = ((hsv[..., 1] < 50) & (hsv[..., 2] > 140)).astype(np.uint8) * 255
+    # Paper is unsaturated; it may be fairly dark where the phone casts a shadow.
+    mask = ((hsv[..., 1] < 50) & (hsv[..., 2] > 90)).astype(np.uint8) * 255
     k = max(5, min(rgb.shape[:2]) // 120)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k * 3, k * 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    # A wide opening cuts thin joins between the page and pale background
+    # patterns (bedsheet flowers), so they do not become part of the page.
+    mask = cv2.morphologyEx(
+        mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k * 4, k * 4))
+    )
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return rgb, None
@@ -86,10 +91,18 @@ def _crop_to_paper(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
     # A page that already fills the frame (a scan or screenshot) needs no crop.
     if area < 0.2 or area > 0.97:
         return rgb, None
+    # The convex outline keeps a shadowed patch of the page (which the colour
+    # test can miss) from cutting text out of the page.
     filled = np.zeros(mask.shape, np.uint8)
-    cv2.drawContours(filled, [page], -1, 255, thickness=cv2.FILLED)
-    # Pull the edge in slightly so the paper's shadowed border is dropped.
-    filled = cv2.erode(filled, np.ones((k, k), np.uint8))
+    cv2.drawContours(filled, [cv2.convexHull(page)], -1, 255, thickness=cv2.FILLED)
+    # Inside that outline, blank large coloured areas: fingers, or background
+    # showing past a page corner. Pen strokes are too thin to survive the opening.
+    colored = (hsv[..., 1] > 60).astype(np.uint8) * 255
+    colored = cv2.morphologyEx(colored, cv2.MORPH_OPEN, np.ones((k * 3, k * 3), np.uint8))
+    colored = cv2.dilate(colored, np.ones((k, k), np.uint8))
+    filled[colored > 0] = 0
+    # Pull the edge in so the paper's shadowed border and its edge line are dropped.
+    filled = cv2.erode(filled, np.ones((k * 3, k * 3), np.uint8))
     x, y, w, h = cv2.boundingRect(page)
     return rgb[y : y + h, x : x + w], filled[y : y + h, x : x + w]
 
@@ -168,6 +181,14 @@ def _drop_specks(gray: np.ndarray) -> np.ndarray:
     min_area = max(6, int(gray.size * 2e-6))
     small = np.zeros(count, bool)
     small[1:] = stats[1:, cv2.CC_STAT_AREA] < min_area
+    # Shadows along the paper's edge touch the border of the crop; writing does not.
+    h, w = gray.shape
+    x, y = stats[:, cv2.CC_STAT_LEFT], stats[:, cv2.CC_STAT_TOP]
+    right = x + stats[:, cv2.CC_STAT_WIDTH]
+    bottom = y + stats[:, cv2.CC_STAT_HEIGHT]
+    edge = 2
+    small |= (x <= edge) | (y <= edge) | (right >= w - edge) | (bottom >= h - edge)
+    small[0] = False
     out = gray.copy()
     out[small[labels]] = 255
     return out

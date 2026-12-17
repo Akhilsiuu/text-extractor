@@ -29,6 +29,11 @@ LLAMA_DIR = MODELS_DIR / "llama.cpp"
 # both on disk is used. MATH_OCR_VLM_MODEL=2b or 4b forces one set.
 MODEL_SETS = (
     (
+        "qwen3-vl-8b",
+        ("Qwen3VL-8B-Instruct-Q4_K_M.gguf", "Qwen3VL-8B-Instruct-Q8_0.gguf"),
+        ("mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf", "mmproj-Qwen3VL-8B-Instruct-F16.gguf"),
+    ),
+    (
         "qwen3-vl-4b",
         ("Qwen3VL-4B-Instruct-Q4_K_M.gguf", "Qwen3VL-4B-Instruct-Q8_0.gguf"),
         ("mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf", "mmproj-Qwen3VL-4B-Instruct-F16.gguf"),
@@ -41,6 +46,11 @@ MODEL_SETS = (
 )
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = int(os.environ.get("MATH_OCR_VLM_PORT", "8765"))
+# Set MATH_OCR_VLM_URL (e.g. http://office-pc:8765) to use a model server that
+# runs on another computer (see backend/serve_vlm.py) instead of starting one here.
+REMOTE_URL = os.environ.get("MATH_OCR_VLM_URL", "").strip().rstrip("/")
+BASE_URL = REMOTE_URL or f"http://{SERVER_HOST}:{SERVER_PORT}"
+API_KEY = os.environ.get("MATH_OCR_VLM_KEY", "").strip()
 
 PAGE_PROMPT = (
     "Transcribe the handwritten math notes in this image into LaTeX, exactly as written. "
@@ -79,6 +89,25 @@ LINE_PROMPT = (
     "write them as \\bar{i}, \\bar{j}, \\bar{k}. "
     "Write cos, sin, tan, log, ln and lim as \\cos, \\sin, \\tan, \\log, \\ln, \\lim. "
     "A determinant drawn with vertical bars is \\begin{vmatrix} ... \\end{vmatrix}."
+)
+REVIEW_PROMPT = (
+    "The image is a page of handwritten math notes. Below it is a draft LaTeX "
+    "transcription that may contain reading mistakes. Check every line of the draft "
+    "against the image and return the corrected transcription.\n"
+    "Rules:\n"
+    "- Keep the same lines in the same order. Do not add, remove, solve, simplify or "
+    "continue anything.\n"
+    "- Fix symbols the draft misread, by looking at the image.\n"
+    "- Where the handwriting is ambiguous, use consistent, standard textbook notation: "
+    "a function's argument matches the variable it depends on (for example A(\\lambda) "
+    "and B(\\lambda) when integrated with d\\lambda; f(x) inside an integral in dx), "
+    "the differential matches the integration variable, the same variable keeps the same "
+    "letter on every line, and a transform is written with its usual subscript "
+    "(F_c for a cosine transform, F_s for a sine transform).\n"
+    "- Keep accents exactly as written: a bar stays \\bar, a hat stays \\hat.\n"
+    "- If something is crossed out on the page, leave it out.\n"
+    "- Headings stay plain text lines; each equation stays in its own $$...$$ block.\n"
+    "Return only the corrected transcription, with no commentary."
 )
 MAX_LINES = 60
 PAGE_MAX_TOKENS = 1400
@@ -128,6 +157,16 @@ def _first_existing(names: tuple[str, ...]) -> Path:
 
 
 def status() -> dict[str, Any]:
+    if REMOTE_URL:
+        reachable = _server_healthy()
+        return {
+            "engine": _remote_model_name() if reachable else "qwen3-vl",
+            "ready": reachable,
+            "files_ready": reachable,
+            "runtime_ready": reachable,
+            "error": None if reachable else f"The model server at {REMOTE_URL} is not reachable.",
+            "device": "remote",
+        }
     paths = model_paths()
     files_ready = bool(paths["llm"] and paths["llm"].is_file() and paths["mmproj"] and paths["mmproj"].is_file())
     runtime_ready = bool(paths["server"] or paths["cli"])
@@ -146,7 +185,7 @@ def available() -> bool:
     return bool(info["files_ready"] and info["runtime_ready"])
 
 
-def recognize_image(image: Image.Image) -> str:
+def recognize_image(image: Image.Image, tidy: bool = True) -> str:
     if not available():
         raise RuntimeError(
             "Local Qwen3-VL files are missing. Run: python backend\\setup_local_vlm.py"
@@ -155,6 +194,8 @@ def recognize_image(image: Image.Image) -> str:
     chunks: list[str] = []
     for page in pages:
         text = _read_page(page)
+        if tidy and text.strip():
+            text = _review(page, text)
         if text.strip():
             chunks.append(text.strip())
     return "\n\n".join(chunks).strip()
@@ -179,8 +220,32 @@ def _read_page(page: Image.Image) -> str:
 
 
 def _ran_away(text: str, line_count: int) -> bool:
-    blocks = [b for b in re.split(r"\n\s*\n", text or "") if b.strip()]
-    return len(blocks) > int(line_count * 1.5) + 2
+    return _count_blocks(text) > int(line_count * 1.5) + 2
+
+
+def _count_blocks(text: str) -> int:
+    """Count display equations plus non-empty text lines outside them."""
+    text = text or ""
+    displays = re.findall(r"\$\$.*?\$\$", text, flags=re.DOTALL)
+    rest = re.sub(r"\$\$.*?\$\$", "\n", text, flags=re.DOTALL)
+    return len(displays) + sum(1 for line in rest.splitlines() if line.strip())
+
+
+def _review(page: Image.Image, draft: str) -> str:
+    """Second pass: the model checks its draft against the image and fixes notation.
+
+    Kept only if it has about the same number of lines, so a review that
+    drops or invents lines falls back to the draft.
+    """
+    budget = min(PAGE_MAX_TOKENS, len(draft) // 2 + 300)
+    try:
+        revised = _transcribe(page, prompt=REVIEW_PROMPT + "\n\nDraft:\n" + draft, max_tokens=budget)
+    except RuntimeError:
+        return draft
+    before, after = _count_blocks(draft), _count_blocks(revised)
+    if not revised.strip() or after > before + max(1, before // 4) or after < before - max(1, before // 4):
+        return draft
+    return revised
 
 
 def _transcribe_lines(page: Image.Image, boxes: list | None = None) -> str | None:
@@ -290,9 +355,9 @@ def _transcribe(image: Image.Image, prompt: str = PAGE_PROMPT, max_tokens: int =
             }
         ],
     }
-    url = f"http://{SERVER_HOST}:{SERVER_PORT}/v1/chat/completions"
+    url = f"{BASE_URL}/v1/chat/completions"
     try:
-        response = requests.post(url, json=payload, timeout=180)
+        response = requests.post(url, json=payload, timeout=300, headers=_headers())
     except requests.RequestException as exc:
         raise RuntimeError(f"Local vision model request failed: {exc}") from exc
     if response.status_code >= 400:
@@ -305,8 +370,37 @@ def _transcribe(image: Image.Image, prompt: str = PAGE_PROMPT, max_tokens: int =
     return _clean_transcription(text or "")
 
 
+def _headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
+
+
+def _remote_model_name() -> str:
+    for name in _served_model_files():
+        for set_name, llms, _projs in MODEL_SETS:
+            if Path(name).name in llms:
+                return set_name
+    return "qwen3-vl"
+
+
+def _served_model_files() -> list[str]:
+    try:
+        data = requests.get(f"{BASE_URL}/v1/models", timeout=3, headers=_headers()).json()
+    except (requests.RequestException, ValueError):
+        return []
+    names = [m.get("model") or m.get("name") or "" for m in data.get("models", []) or []]
+    names += [m.get("id", "") for m in data.get("data", []) or []]
+    return [n.replace("\\", "/") for n in names if n]
+
+
 def _ensure_server() -> None:
     global _server_proc, _ready, _error
+    if REMOTE_URL:
+        if _server_healthy():
+            _ready, _error = True, None
+            return
+        _ready = False
+        _error = f"The model server at {REMOTE_URL} is not reachable. Is serve_vlm.py running there?"
+        raise RuntimeError(_error)
     with _lock:
         paths = model_paths()
         if _server_healthy():
@@ -393,13 +487,7 @@ def _start_server(server: Path, paths: dict[str, Any], ngl: str) -> None:
 
 
 def _server_model_matches(llm: Path) -> bool:
-    try:
-        response = requests.get(f"http://{SERVER_HOST}:{SERVER_PORT}/v1/models", timeout=2)
-        names = [m.get("model") or m.get("name") or "" for m in response.json().get("models", [])]
-        names += [m.get("id", "") for m in response.json().get("data", [])]
-    except (requests.RequestException, ValueError, AttributeError):
-        return False
-    return any(Path(n).name == llm.name for n in names if n)
+    return any(Path(n).name == llm.name for n in _served_model_files())
 
 
 def _stop_stale_server() -> None:
@@ -433,7 +521,7 @@ def _stop_stale_server() -> None:
 
 def _server_healthy() -> bool:
     try:
-        response = requests.get(f"http://{SERVER_HOST}:{SERVER_PORT}/health", timeout=1.5)
+        response = requests.get(f"{BASE_URL}/health", timeout=3 if REMOTE_URL else 1.5, headers=_headers())
         return response.status_code < 500
     except requests.RequestException:
         return False
@@ -518,7 +606,16 @@ def _clean_transcription(text: str) -> str:
             continue
         lines.append(line.rstrip())
     cleaned = "\n".join(lines).strip()
+    cleaned = _unwrap_text_blocks(cleaned)
     return _drop_repeated_tail(cleaned)
+
+
+_TEXT_ONLY_BLOCK = re.compile(r"\$\$\s*\\(?:text|mathrm|textbf)\{([^{}$]*)\}\s*\$\$")
+
+
+def _unwrap_text_blocks(text: str) -> str:
+    """A heading wrapped as $$ \\text{Sin F.T} $$ becomes a plain text line."""
+    return _TEXT_ONLY_BLOCK.sub(lambda m: m.group(1).strip(), text)
 
 
 def _drop_repeated_tail(text: str) -> str:

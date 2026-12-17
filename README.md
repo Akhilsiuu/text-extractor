@@ -40,6 +40,8 @@ On macOS or Linux, activate the virtualenv with `source .venv/bin/activate` and 
 
 `setup_local_vlm.py` stores the runtime and weights in the `models` folder. That folder is gitignored.
 
+The setup script picks the model size from your GPU's memory: Qwen3-VL-8B with 8 GB or more, 4B with 4 GB or more, otherwise 2B. To choose yourself, pass `--model 2b`, `--model 4b` or `--model 8b`. RTX 50-series GPUs get the CUDA 13 build of llama.cpp, which needs NVIDIA driver 580 or newer.
+
 ## Run
 
 ```powershell
@@ -50,6 +52,27 @@ python backend\app.py
 Open [http://127.0.0.1:5000](http://127.0.0.1:5000). If that port is already taken, set `PORT` first, for example `$env:PORT = "5055"`.
 
 The first conversion starts the local Qwen3-VL model. Later scans reuse that process.
+
+## Use a stronger PC on your network
+
+If another computer has a better GPU, it can run the model while you use the app here. Nothing leaves your own machines.
+
+On the computer with the GPU (after copying the project and running the setup steps above):
+
+```powershell
+.\.venv\Scripts\activate
+python backend\serve_vlm.py
+```
+
+It prints the lines to use on this computer, something like:
+
+```powershell
+$env:MATH_OCR_VLM_URL = "http://192.168.1.20:8765"
+$env:MATH_OCR_VLM_KEY = "<the printed key>"
+python backend\app.py
+```
+
+The key is created on the first run and kept in `models\vlm-server-key.txt` on the GPU computer. Windows may ask to allow `llama-server` through the firewall on the GPU computer; allow it on private networks only. If the two computers are not on the same network, install Tailscale on both and use the GPU computer's Tailscale address.
 
 ## Use
 

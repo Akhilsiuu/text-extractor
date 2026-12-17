@@ -124,7 +124,7 @@ def image_to_png_bytes(image: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def recognize(image: Image.Image, engine: str = "auto") -> dict[str, Any]:
+def recognize(image: Image.Image, engine: str = "auto", tidy: bool = True) -> dict[str, Any]:
     engine = (engine or "auto").strip().lower()
     if engine not in {"auto", "local", "vlm", "pix2text", "gemini", "openai"}:
         raise ValueError("Unknown OCR engine.")
@@ -151,7 +151,7 @@ def recognize(image: Image.Image, engine: str = "auto") -> dict[str, Any]:
         try:
             # The cleaned page is already a flat black-on-white scan; sharpening it
             # again would bring back faint show-through.
-            latex = fix_symbol_lookalikes(vlm_recognize(image))
+            latex = fix_symbol_lookalikes(vlm_recognize(image, tidy=tidy))
             result = _result(latex, vlm_status()["engine"])
             # Formula OCR only helps on a single cropped equation; on a full page it
             # takes over a minute and is never picked, so skip it there.
